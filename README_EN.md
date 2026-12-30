@@ -1,6 +1,6 @@
 # Archive Classifier
 
-<p align="center"><img src="./head-en.png" alt="Messy files, learned rules, automatic classification"></p>
+<p align="center"><img src="./head-en.svg" alt="Claude turns messy files into learned rules, then files them neatly"></p>
 <p align="center"><a href="./README.md">简体中文</a> · <strong>English</strong></p>
 
 Let an AI agent file messy material into your existing folders through **heuristic learning**.

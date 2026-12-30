@@ -1,6 +1,6 @@
 # Archive Classifier
 
-<p align="center"><img src="./head-cn.png" alt="杂乱文件、学习规则、自动分类"></p>
+<p align="center"><img src="./head-cn.svg" alt="Claude 把杂乱文件写成规则，再归类整齐"></p>
 <p align="center"><strong>简体中文</strong> · <a href="./README_EN.md">English</a></p>
 
 让 AI 用**启发式学习**，把杂乱的资料归进您已有的目录。
