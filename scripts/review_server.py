@@ -3,7 +3,7 @@
 
   1. Click a source unit in the page -> opens it READ-ONLY with the OS default viewer
      (files) or a file browser (folders).  GET /open?src=<relpath under SRC_ROOT>
-  2. "提交待重分类" -> POST /reclassify-queue writes <name>_reclassify_queue.json next to the
+  2. "提交审阅反馈" -> POST /reclassify-queue writes <name>_reclassify_queue.json next to the
      HTML, which scripts/reclassify.py then consumes.
 
 It serves the built review HTML at `/` (re-read on every request, so after reclassify.py
@@ -126,10 +126,10 @@ def make_handler(html_path, src_root, queue_path):
                 self._send(404, "not found")
 
         def do_POST(self):
-            """处理 POST 请求：仅支持 "/reclassify-queue"，用于接收页面提交的待重分类队列。
+            """处理 POST 请求：仅支持 "/reclassify-queue"，用于接收页面提交的审阅反馈队列。
 
             说明：
-                页面上勾选“需要重新分类”并点击“提交待重分类”后，会把这些单元的列表
+                页面上点击“提交审阅反馈”后，会把人工确认的单元（verdict=ok）和需要重新分类的单元（verdict=redo）
                 以 JSON 数组形式 POST 到这里。本方法读取请求体、校验其确实是一个
                 JSON 数组，然后原样写入 queue_path 文件（覆盖式写入），供
                 reclassify.py 后续读取消费。写入成功后返回包含数量和文件名的 JSON。

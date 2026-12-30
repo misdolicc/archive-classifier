@@ -1,6 +1,6 @@
 ---
 name: archive-classifier
-description: Classify a large or messy source folder of files into an existing target taxonomy directory tree and produce a review-ready move plan (no real moves by default), plus a single-file HTML review tool. Use when the user asks to sort / organize / 归类 / 分类 files or a data dump into a destination folder structure — especially at scale (thousands+ files, software / driver / library / equipment dumps) where package-level grouping, leaf-only placement, and a reviewable move plan are needed.
+description: Classify a large or messy source folder of files into an existing target taxonomy directory tree and produce a review-ready move plan (no real moves by default), plus a single-file HTML review tool. Use when the user asks to sort / organize / 归类 / 分类 files or a data dump into a destination folder structure — especially at scale (thousands+ files, software / driver / library / equipment dumps) where package-level grouping, leaf-only placement, and a reviewable move plan are needed. Also use to improve an existing plan's rules from human review feedback.
 ---
 
 # Archive Classifier
@@ -8,6 +8,11 @@ description: Classify a large or messy source folder of files into an existing t
 Turn a raw source folder into a **move plan** that maps its contents into an existing
 **target taxonomy tree**, then hand the user a self-contained **HTML review tool**. Do NOT
 move files unless explicitly asked — produce a plan first.
+
+**How it learns.** The learned policy is code: `eff_depth` + `classify` in the project's `run.py`.
+You improve it by editing that code against human review feedback, and a regression gate decides
+whether an edit is kept. Spend your intelligence on improving the rules, never on classifying
+units one by one; no model runs when the rules run. See **Learning loop**.
 
 ## Core rules
 
@@ -53,6 +58,13 @@ move files unless explicitly asked — produce a plan first.
    immediately — that is the only sound way to tell "a genuine new category" apart from
    "content that happens to look like one"; never re-derive the whole manifest from a live
    scan once real content has been moved in.
+8. **Human answers are data; rules are for patterns.** A human-confirmed unit always keeps its
+   confirmed target in the plan, whatever `classify()` says. So never hard-code a one-off path into
+   `classify()` just to raise the score: write a rule only when it states a reason that should
+   hold for units nobody has reviewed yet.
+9. **Never trade a known-good answer for a new one.** A rule edit that breaks a previously-correct,
+   human-confirmed unit is rejected. Don't bypass the gate by deleting labels or editing the
+   state files; if a label itself looks wrong, ask the user.
 
 ## Workflow
 
@@ -106,13 +118,10 @@ move files unless explicitly asked — produce a plan first.
 10. **Optional backend + re-classify loop.** Serve the page with `scripts/review_server.py HTML`
     (binds 127.0.0.1, reads srcRoot/name from the HTML's `__META__`). Then: (a) clicking a source
     unit opens it **read-only** in the OS default viewer (`GET /open`, path confined to srcRoot);
-    (b) ticking **需要重新分类** on wrong rows and hitting **提交待重分类** POSTs them to
-    `<name>_reclassify_queue.json`. To re-classify: improve the rules in `run.py` (same
-    `classify()` method), then run `scripts/reclassify.py` — it re-runs `classify()` on **only**
-    the queued units, updates `units.json` (new leaf/status/note + bumped `rev`) and rebuilds the
-    HTML. On refresh the bumped `rev` makes the page drop stale local state for those units so they
-    show the fresh target and re-enter review. Without the backend, 提交待重分类 downloads the same
-    queue JSON to feed `reclassify.py`.
+    (b) **提交审阅反馈** POSTs the user's feedback to `<name>_reclassify_queue.json`: reviewed or
+    retargeted rows as confirmed answers, ticked **需要重新分类** rows as "current target is
+    wrong". Without the backend the button downloads the same JSON; put it next to the HTML.
+    Then run the **Learning loop**.
 11. **Don't move by default.** After the user has reviewed and exported the plan, run
     `scripts/move_plan.py` to apply it — it reads the reviewed `…_已审阅.txt`, and for each
     `源单元 => 目标叶子` line places the **whole unit** (package folder or loose file) into the
@@ -121,11 +130,50 @@ move files unless explicitly asked — produce a plan first.
     preview + log, then flip to apply. If `CREATE_MISSING_LEAVES=True` makes it create a leaf,
     it auto-registers that leaf via `add_leaves` so it isn't lost on the next round.
 
+## Learning loop
+
+One step = feedback → diagnose → edit code → gate → keep or revert. Set the constants at the top of
+`scripts/reclassify.py` once per project.
+
+1. **Get feedback in batches.** For large plans, don't wait for a full review: ask the user to
+   review roughly 30–50 units spread across different rules and top folders, then submit. Include
+   rows marked `normal`: a confidently wrong rule shows up nowhere else. Learn from that batch,
+   then ask for the next.
+2. **Read the history first.** `<units>_trials.jsonl` has every earlier attempt, including rejected
+   ones. Don't retry an idea it shows failing.
+3. **Diagnose by cluster, not by row.** Group the errors and name the cause: rule too broad, wrong
+   order, missing vocabulary, wrong `eff_depth`, or a category whose meaning you misread (ask the
+   user). For opaque names, inspect content per rule 4.
+4. **Edit `run.py`, one idea at a time**, so the result can be attributed to it.
+5. **Score it:** `reclassify.py --check --note "what and why"` (ASCII note in Git Bash). No plan data
+   changes. Read, in this order:
+   - *REGRESSIONS*: must be empty. Narrow or reorder the rule.
+   - *silent errors*: wrong but marked `normal`. Fix these, or make the rule return `uncertain`.
+   - *unconfirmed units whose target changed*: the edit's side effects. Check that they make sense.
+   - *still wrong*: fix only if they share a pattern; one-offs are already handled by rule 8.
+6. **Accept:** the same command without `--check`. It re-runs every unit, updates `units.json`,
+   rebuilds the HTML and snapshots `run.py`. Confirmed rows stay reviewed; changed or requeued rows
+   return to review.
+7. **Compress.** Rules pile up into a mess if you only add. The report lists `return` lines that hit
+   0 units (dead or shadowed) or 1 unit (probably memorized). Every couple of rounds, remove or
+   merge them and accept again; no new feedback is needed, and the gate shows whether behaviour held.
+8. **Know when to stop.** Trust *fresh feedback* (rules scored on new answers before you edited),
+   not the confirmed-set score, which rises simply because you tuned on it. Reviewers often pick
+   suspicious rows, so read it as a trend, not as whole-dataset accuracy. Stop when it is high or
+   flat and the remaining errors are one-offs; report both numbers to the user.
+
+Changing `eff_depth` changes the units, so re-run `run.py` instead, then rebuild the HTML. It keeps
+confirmed answers, refuses to write on a regression, and reports labels whose unit no longer exists.
+
+**Next dump, same target tree:** start from the last accepted `run.py`, not the blank template, and
+keep category semantics the user confirmed as comments beside the rules they justify.
+
 ## Files
 - `scripts/units_lib.py` — walk, leaf discovery (`leaf_dirs` raw scan, `stable_leaf_dirs`
   manifest-backed lookup, `add_leaves` to register genuinely new leaves — rule 7), unit
   enumeration (leaf-only, package-aware), depth-shape preview (`preview_depth`, to inform
-  `eff_depth`), file counting, plan writer, verifier. Import this; write only `eff_depth` +
+  `eff_depth`), file counting, plan writer, verifier, learning state (`load_state`, `carry_over`,
+  `rule_hits`). Import this; write only `eff_depth` +
   `classify`.
 - `scripts/classify_example.py` — runnable skeleton showing eff_depth + a keyword ruleset.
 - `scripts/build_review_html.py` — fills `templates/review.html` from units.json + leaf list;
@@ -134,9 +182,12 @@ move files unless explicitly asked — produce a plan first.
 - `scripts/move_plan.py` — apply a reviewed plan: whole-unit copy/move into leaves,
   conflict-rename, leaf validation, dry-run-first + log.
 - `scripts/review_server.py` — optional 127.0.0.1 backend: serves the HTML, `/open` (read-only
-  open a source unit), `/reclassify-queue` (capture 需要重新分类 marks).
-- `scripts/reclassify.py` — re-run `classify()` on the queued units, merge new leaf/status/note
-  (+ bump `rev`) into units.json, rebuild the HTML.
+  open a source unit), `/reclassify-queue` (capture review feedback).
+- `scripts/reclassify.py` — the learning step: scores the current rules against human-confirmed
+  answers, rejects regressions and invalid leaves, then updates units.json + HTML. `--check` = score only.
+- Learning state, next to `units.json`: `<units>_golden.json` (confirmed answers = regression tests),
+  `<units>_trials.jsonl` (every attempt), `<units>_accepted_run.py` (last accepted rules). Keep
+  these; they are the project's memory.
 - `templates/review.html` — JSON-driven review UI (`__LEAVES__`, `__UNITS__`, `__META__` placeholders).
 
 ## Notes

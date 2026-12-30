@@ -41,7 +41,7 @@ This `README_EN.md` is for people. It explains what each step does, why the work
   6. [Run classification and generate the plan](#6-run-classification-and-generate-the-plan)
   7. [Verify coverage](#7-verify-coverage)
   8. [Build the HTML review tool](#8-build-the-html-review-tool)
-  9. [Run the optional review and reclassification loop](#9-run-the-optional-review-and-reclassification-loop)
+  9. [Run the optional review and learning loop](#9-run-the-optional-review-and-learning-loop)
   10. [Apply the reviewed move plan](#10-apply-the-reviewed-move-plan)
 - [Key concepts](#key-concepts)
 - [Windows and CJK path notes](#windows-and-cjk-path-notes)
@@ -95,7 +95,7 @@ The remaining files serve these roles:
 - `verify_coverage.py`: checks coverage, destination validity, and duplicate units.
 - `build_review_html.py`: builds the self-contained review page from `units.json` and the trusted leaf list.
 - `review_server.py`: optional local backend for opening source units and submitting a reclassification queue.
-- `reclassify.py`: reruns the project rules only for units marked for reclassification.
+- `reclassify.py`: learns from review feedback by scoring edited rules, rejecting regressions, and updating the plan.
 - `move_plan.py`: applies an approved plan by copying or moving whole units.
 - `templates/review.html`: the review interface template.
 
@@ -382,7 +382,7 @@ The review page supports:
 
 Opening the page through `file://` supports normal review, editing, and export. Opening source units and submitting a reclassification queue require the optional local backend.
 
-### 9. Run the optional review and reclassification loop
+### 9. Run the optional review and learning loop
 
 ```bash
 PYTHONIOENCODING=utf-8 python scripts/review_server.py ./review.html
@@ -393,23 +393,47 @@ PYTHONIOENCODING=utf-8 python scripts/review_server.py ./review.html
 When served through the backend:
 
 - Clicking a source path opens that file or folder read-only in the operating system's default viewer. The server confines resolved paths to the configured source root.
-- Submitting rows marked for reclassification writes `<name>_reclassify_queue.json`.
+- Submitting review feedback writes `<name>_reclassify_queue.json`. Reviewed or retargeted rows are **confirmed answers**; rows marked for reclassification mean **the current target is wrong**.
 
-The reclassification loop is:
+The **learning loop** borrows from Jiayi Weng's [Heuristic Learning](https://trinkle23897.github.io/learning-beyond-gradients/): what is learned is code, and the Agent updates it by editing that code in response to feedback.
 
-1. Mark incorrect rows as needing reclassification and submit the queue.
-2. Improve `classify()` in `run.py`.
-3. Run:
+| Heuristic Learning | This Skill |
+|---|---|
+| Policy | `eff_depth()` and `classify()` in `run.py` |
+| Feedback | Your confirmations, corrections, and reclassification marks |
+| Update | The Agent edits the rules |
+| Avoiding forgetting | Confirmed answers are regression tests; an edit that breaks one is rejected |
+| Memory | Every attempt is logged, including failures |
+| Compression | Rules that match no units, or only one, are reported for cleanup |
+
+Each round:
+
+1. Review a batch and submit the feedback. For large plans, use 30–50 units from different folders, including some that are not marked uncertain.
+2. The Agent looks for shared causes behind the errors and edits `run.py`.
+3. Score the edit without changing plan data:
 
    ```bash
-   PYTHONIOENCODING=utf-8 python scripts/reclassify.py
+   PYTHONIOENCODING=utf-8 python scripts/reclassify.py --check --note "why"
    ```
 
-4. Refresh the review page.
+4. Run it again without `--check` to accept. It reruns the rules on **all** units, updates `units.json`, and rebuilds the HTML. If any confirmed unit goes from right to wrong, or a target is not a valid leaf, the edit is rejected and the plan stays as it was.
+5. Refresh the page. Confirmed rows stay reviewed; changed or requeued rows return to review.
 
-`reclassify.py` processes only queued units. It updates `leaf`, `status`, and `note`, increments each processed unit's `rev`, rebuilds the HTML, and archives the consumed queue as `.done`. A higher `rev` tells the browser to discard stale local review state for those units so they return to the review queue with fresh results.
+Key numbers in the report:
 
-The `OVERRIDES` dictionary also supports one-off manual destinations without changing the general rules.
+- **fresh feedback**: how the rules scored on the new answers **before** the edit. They had not seen those answers, so this best reflects real quality. Reviewers often start with suspicious rows, so treat it as a trend rather than overall accuracy.
+- **confirmed set**: the score on all confirmed answers. It is optimistic because the rules were tuned on them.
+- **silent errors**: wrong results that were not marked uncertain. Fix these first.
+
+Confirmed answers **always override the rules** in the plan, so one-off cases do not belong in `classify()`. Entries in `OVERRIDES` are treated as confirmed answers too.
+
+Learning state is stored next to `units.json` and should be kept:
+
+- `<units>_golden.json`: confirmed answers
+- `<units>_trials.jsonl`: a record of every attempt
+- `<units>_accepted_run.py`: the last accepted rules, for comparison or rollback
+
+Changing `eff_depth` changes the units themselves, so rerun `run.py` and rebuild the HTML instead. Confirmed answers are kept, and regressions are still refused.
 
 ### 10. Apply the reviewed move plan
 
@@ -449,7 +473,7 @@ Execution guarantees include:
 | **Unit depth (`eff_depth`)** | The source-directory level at which a branch becomes one complete unit. |
 | **Depth preview (`preview_depth`)** | A sampled view of directories at each depth and whether they still contain subdirectories. |
 | **Coverage verification (`verify`)** | Checks that every source file is accounted for, every target is valid, and no source unit is duplicated. |
-| **Revision (`rev`)** | Per-unit classification version; incrementing it resets stale browser review state after reclassification. |
+| **Revision (`rev`)** | Per-unit classification version; it increases when an unconfirmed target changes or a unit is requeued, which resets stale browser review state. |
 | **`status: uncertain`** | Marks a valid but semantically unresolved classification for focused human review. |
 
 ---

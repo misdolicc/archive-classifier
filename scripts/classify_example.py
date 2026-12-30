@@ -94,6 +94,14 @@ if __name__ == "__main__":
         sys.exit("EDIT-ME: set FALLBACK_LEAF to a real catch-all leaf in DST (e.g. '.../其他').")
     units = U.enumerate_units(SRC, eff_depth)
     rows = U.build_rows(units, classify)
+    # 重跑时带上历史：人工确认过的结果不会被规则冲掉；规则若把以前答对的改错了，就拒绝写出。
+    rep = U.carry_over(rows, *U.load_state(JSONF))
+    if rep["broken"]:
+        for src, truth, raw in rep["broken"]:
+            print(f"  REGRESSION {src}\n      human: {truth}\n      rules: {raw}")
+        sys.exit(f"{len(rep['broken'])} human-confirmed unit(s) broken by the new rules - nothing written.")
+    if rep["orphaned"]:
+        print(f"note: {len(rep['orphaned'])} confirmed label(s) no longer match a unit (eff_depth changed?)")
     U.dump_json(rows, JSONF)
     U.write_plan(rows, PLAN, SRC + "/", DST + "/")
     r = U.verify(rows, SRC, DST)

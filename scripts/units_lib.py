@@ -15,7 +15,7 @@ The caller supplies two project-specific callables:
     与项目相关的函数：eff_depth(parts) 决定某路径的单元深度，classify(rel) 决定
     某个源单元应归入哪个目标叶子目录。
 """
-import os, json
+import os, sys, ast, json
 from collections import defaultdict, Counter
 
 
@@ -403,3 +403,125 @@ def verify(rows, src, dst):
 def dump_json(rows, path):
     """把行数据 rows 以 JSON 格式写入 path（供 build_review_html.py / reclassify.py 等读取）。"""
     json.dump(rows, open(path, "w", encoding="utf-8"), ensure_ascii=False, indent=0)
+
+
+# ===== 从人工反馈中学习（heuristic learning）：标签集 / 回归闸门 / 规则命中统计 =====
+
+def norm_leaf(s):
+    """路径比较用的规范化 key：分隔符、首尾斜杠、大小写都不敏感。"""
+    return s.replace("\\", "/").strip().strip("/").lower()
+
+
+def golden_path(jsonf):
+    """人工确认标签集的路径：与 units.json 同目录，名为 `<units>_golden.json`。"""
+    return os.path.splitext(jsonf)[0] + "_golden.json"
+
+
+def load_state(jsonf):
+    """读取上一轮的学习状态。
+
+    参数：
+        jsonf (str): units.json 路径。
+    返回：
+        tuple(list[dict], dict[str, str]): (上一轮的行数据, {源单元: 人工确认的叶子})；
+        文件不存在时对应项为空。
+    """
+    def read(p, empty):
+        if not os.path.isfile(p):
+            return empty
+        with open(p, encoding="utf-8") as f:
+            return json.load(f)
+    return read(jsonf, []), read(golden_path(jsonf), {})
+
+
+def carry_over(rows, prev, golden):
+    """把上一轮状态带入新一轮 rows（就地修改），并对照人工标签给规则打分。
+
+    说明：
+        - 计划层面：人工确认过的单元永远采用人工结果，规则说什么都不影响。因此个例
+          不需要硬编码进 classify()，规则只负责可推广的模式。
+        - 规则层面：仍用规则的原始输出打分。原始输出与人工结果不同时存入行的 `rule`
+          字段，供下一轮判断“上次对、这次错”（即回归 / 遗忘）。
+        - rev：未经人工确认的单元目标变化时 +1，使审阅页面让它重新进入待审阅；
+          人工确认过的单元不加，保留页面上的“已审阅”状态。
+
+    参数：
+        rows (list[dict]): build_rows() 的新输出。
+        prev (list[dict]): 上一轮 units.json 的行数据。
+        golden (dict[str, str]): 人工确认的 {源单元: 叶子}。
+    返回：
+        dict: labeled（参与打分的标签数）、right、broken（回归）、fixed、
+        wrong（仍然错）、silent（错了却标成 normal，最危险）、
+        changed（[(src, 旧叶子, 新叶子)]，未经人工确认却改了目标的单元）、
+        orphaned（标签对应的单元已不存在，通常因为改了 eff_depth）。
+    """
+    old = {r["src"]: r for r in prev}
+    rep = {"labeled": 0, "right": 0, "broken": [], "fixed": [], "wrong": [],
+           "silent": [], "changed": [],
+           "orphaned": sorted(set(golden) - {r["src"] for r in rows})}
+    for r in rows:
+        src, raw, p = r["src"], r["leaf"], old.get(r["src"])
+        rev = int(p.get("rev", 0)) if p else 0
+        if src in golden:
+            truth = golden[src]
+            ok = norm_leaf(raw) == norm_leaf(truth)
+            was = p is not None and norm_leaf(p.get("rule", p["leaf"])) == norm_leaf(truth)
+            rep["labeled"] += 1
+            rep["right"] += ok
+            if not ok:
+                rep["broken" if was else "wrong"].append((src, truth, raw))
+                if r["status"] == "normal":
+                    rep["silent"].append((src, truth, raw))
+                r["rule"] = raw
+            elif p and not was:
+                rep["fixed"].append((src, truth, raw))
+            r.update(leaf=truth, status="normal", note="人工确认")
+        elif p and norm_leaf(p["leaf"]) != norm_leaf(raw):
+            rep["changed"].append((src, p["leaf"], raw))
+            rev += 1
+        r["rev"] = rev
+    return rep
+
+
+def rule_hits(classify, srcs):
+    """统计 classify() 里每条 return 命中了多少单元，用来找出该精简的规则。
+
+    说明：
+        命中 0 的是死规则（或被前面的规则遮蔽），命中 1 的多半是在硬背个例。
+
+    参数：
+        classify (Callable): 驱动脚本里的分类函数。
+        srcs (Iterable[str]): 全部源单元路径。
+    返回：
+        dict[int, int]: {return 语句的起始行号: 命中单元数}。
+    """
+    code = classify.__code__
+    with open(code.co_filename, encoding="utf-8-sig") as f:
+        tree = ast.parse(f.read())
+    fn = next(n for n in tree.body
+              if isinstance(n, ast.FunctionDef) and n.name == code.co_name)
+    spans, todo = [], list(fn.body)
+    while todo:
+        n = todo.pop()
+        if isinstance(n, ast.Return):
+            spans.append((n.lineno, n.end_lineno))
+        elif not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            todo.extend(ast.iter_child_nodes(n))
+    hits = {a: 0 for a, _ in sorted(spans)}
+
+    def local(frame, event, arg):
+        if event == "return":
+            for a, b in spans:
+                if a <= frame.f_lineno <= b:
+                    hits[a] += 1
+                    break
+        return local
+
+    before = sys.gettrace()
+    sys.settrace(lambda frame, event, arg: local if frame.f_code is code else None)
+    try:
+        for s in srcs:
+            classify(s)
+    finally:
+        sys.settrace(before)
+    return hits

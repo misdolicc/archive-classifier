@@ -78,7 +78,7 @@ main{padding:12px 14px 60px}
     <button id="expand">展开/折叠</button>
     <button id="exp">导出计划(txt)</button>
     <button id="csv">导出CSV</button>
-    <button id="reclsBtn" title="把勾选“需要重新分类”的条目交给模型重新分类">提交待重分类</button>
+    <button id="reclsBtn" title="提交已审阅/已改目标的条目（作为正确答案）和勾选“需要重新分类”的条目，供模型改进规则">提交审阅反馈</button>
     <button id="reset" class="danger">重置审阅</button>
   </div>
   <div class="progress"><div id="bar"></div></div>
@@ -112,7 +112,7 @@ const BIG=+META.big>0?+META.big:500;                   // "large package" thresh
 {const b=document.querySelector('[data-f="big"]');if(b)b.textContent='大包(>'+BIG+')';}
 // HAS_BACKEND：判断本页是否是被 review_server.py 用 http(s):// 提供服务打开的
 //（而不是直接双击以 file:// 方式打开）。只有前者才能使用「点击打开源文件」和
-// 「提交待重分类」这两个需要后端配合的功能；后者会自动降级（提示 / 改为下载 JSON）。
+// 「提交审阅反馈」这两个需要后端配合的功能；后者会自动降级（提示 / 改为下载 JSON）。
 const HAS_BACKEND=location.protocol==='http:'||location.protocol==='https:';
 
 // KEY：localStorage 存储键，按数据集名称（META.name）命名空间隔离，避免同时打开
@@ -133,6 +133,9 @@ const isEdited=e=>{const s=ST[e.src];return!!(s&&s.tgt!=null&&norm(s.tgt)!==norm
 const REV=e=>e.rev||0;                                  // embedded classification revision
 // isRecls：该单元是否被用户勾选了「需要重新分类」。
 const isRecls=e=>!!(ST[e.src]&&ST[e.src].recls);        // marked "需要重新分类"
+// isOk：人工给出了明确答案的单元（已审阅，或手动改过目标），且目标合法、没有同时勾选重新分类。
+// 提交后成为规则的回归测试标签，见 reclassify.py。
+const isOk=e=>!isRecls(e)&&(isRev(e)||isEdited(e))&&leafSet.has(norm(effTgt(e)));
 // 状态调解（reconcile）：如果某单元在服务端被重新分类过（reclassify.py 会把它内嵌的
 // rev 版本号加 1），而这个 rev 与我们上次记录本地状态时的 _rev 不一致，说明本地的
 // 审阅/修改记录已经过期——直接丢弃该单元的本地状态，让它显示最新分类结果，
@@ -205,7 +208,7 @@ function render(){
   L.innerHTML=h;updateStats();
 }
 // updateStats：重新计算并刷新页面顶部的统计文字（总单元/文件数、当前显示数量、
-// 待确认/已改/待重分类/非叶子等计数）以及顶部的审阅进度条和“提交待重分类”按钮上的计数。
+// 待确认/已改/待重分类/非叶子等计数）以及顶部的审阅进度条和“提交审阅反馈”按钮上的计数。
 function updateStats(){
   const shown=SHOWN,n=ENTRIES.length,files=ENTRIES.reduce((s,e)=>s+e.count,0),
     un=ENTRIES.filter(e=>e.status==='uncertain').length,
@@ -217,7 +220,7 @@ function updateStats(){
     (rc?` · <span style="color:var(--warn)">待重分类 <b>${rc}</b></span>`:'')+
     (bad?` · <span style="color:var(--red)">非叶子 <b>${bad}</b></span>`:'')+` · 已审 <b>${rv}/${n}</b>`;
   $('#bar').style.width=(rv/n*100)+'%';
-  const rb=$('#reclsBtn');if(rb)rb.textContent='提交待重分类'+(rc?'('+rc+')':'');
+  const rb=$('#reclsBtn');if(rb){const ok=ENTRIES.filter(isOk).length;rb.textContent='提交审阅反馈'+(ok||rc?`(确认 ${ok} / 重分 ${rc})`:'');}
 }
 let qTimer;  // debounce search so typing doesn't re-render the whole list on every keystroke
 // 搜索框输入：120ms 防抖后才更新筛选关键字并重渲染，避免每敲一个字就重建整个列表。
@@ -297,19 +300,20 @@ function openSrc(src){
   if(!HAS_BACKEND){alert('“点击打开源文件”需要通过 review_server.py 后端打开本页（http://…），\n当前是以文件方式（file://）打开的。');return;}
   fetch('/open?src='+encodeURIComponent(src)).then(r=>{if(!r.ok)return r.text().then(t=>alert('打开失败：'+t));}).catch(()=>alert('打开失败：后端未运行？'));
 }
-// 功能二：“提交待重分类”按钮 —— 收集所有勾选了“需要重新分类”的单元。
+// 功能二：“提交审阅反馈”按钮 —— 收集两类反馈：verdict=ok（人工确认的正确答案）
+// 和 verdict=redo（勾选了“需要重新分类”，即当前目标是错的）。
 // 若有后端（HAS_BACKEND），POST 到 /reclassify-queue，由 reclassify.py 后续读取处理；
 // 否则（纯 file:// 打开）直接下载同样内容的 JSON 文件，用户手动交给 reclassify.py 处理。
 $('#reclsBtn').addEventListener('click',()=>{
-  const items=ENTRIES.filter(isRecls).map(e=>({src:e.src,leaf:effTgt(e),count:e.count,status:e.status,note:e.note||''}));
-  if(!items.length){alert('没有勾选“需要重新分类”的条目。');return;}
+  const items=ENTRIES.filter(e=>isRecls(e)||isOk(e)).map(e=>({src:e.src,leaf:effTgt(e),verdict:isRecls(e)?'redo':'ok'}));
+  if(!items.length){alert('还没有可提交的反馈：请先标记已审阅、修改目标，或勾选“需要重新分类”。');return;}
   if(HAS_BACKEND){
     fetch('/reclassify-queue',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(items)})
-      .then(r=>r.json()).then(d=>alert('已提交 '+d.count+' 条待重新分类到后端队列。\n模型重新分类并合并后，刷新本页即可看到更新（勾选与审阅状态会自动重置为待复核）。'))
+      .then(r=>r.json()).then(d=>alert('已提交 '+d.count+' 条反馈到后端队列。\n模型改进规则并合并后，刷新本页即可看到更新：确认过的保持不变，目标有变化或要求重分的会重新待审。'))
       .catch(()=>alert('提交失败：后端未运行？'));
   }else{
     dl((META.name||'plan')+'_reclassify_queue.json',JSON.stringify(items,null,0));
-    alert('已导出“待重新分类”清单 JSON，交给模型重新分类后由 reclassify.py 合并回本页。');
+    alert('已导出审阅反馈 JSON，交给模型改进规则后由 reclassify.py 合并回本页。');
   }
 });
 render();  // 首次渲染：页面加载完成后立即按默认筛选条件（全部）渲染出完整列表。

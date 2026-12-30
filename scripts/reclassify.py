@@ -1,21 +1,25 @@
 # -*- coding: utf-8 -*-
-"""Re-classify the units a human flagged "需要重新分类", then merge back into the review HTML.
+"""Learn from review feedback: gate a rule change, then merge it into the review HTML.
 
-Round-trip (feature 2):
-  1. In the review page, tick "需要重新分类" on the wrong rows -> 提交待重分类
-     (backend writes <name>_reclassify_queue.json; or file-mode downloads the same JSON).
-  2. Improve the rules in your driver `run.py` (same classify() method as before) if needed.
-  3. Run this tool: it re-runs classify() on ONLY the queued units, updates units.json (new
-     leaf/status/note + a bumped `rev`), and rebuilds the HTML.
-  4. Refresh the page. The bumped `rev` makes the page drop stale local state for those units,
-     so they show the fresh target and re-enter review (unchecked, unreviewed).
+One learning step (the "policy" is classify() in your run.py; the update is a code edit):
+  1. In the review page, mark rows reviewed / fix targets / tick "需要重新分类" -> 提交审阅反馈
+     (backend writes <name>_reclassify_queue.json; file-mode downloads the same JSON).
+  2. Edit the rules in run.py.
+  3. `reclassify.py --check` scores the edit and changes no plan data. Iterate until it passes.
+  4. `reclassify.py --note "why"` accepts it: updates units.json, rebuilds the HTML.
+     A rule edit that breaks any previously-correct, human-confirmed unit is REJECTED.
 
-`classify()` is imported from your driver so the classification logic stays identical to the
-first pass. For one-off manual placements, add entries to OVERRIDES (src -> leaf).
+State kept next to units.json:
+  <units>_golden.json      human-confirmed {src: leaf}; regression tests, and always win in the plan
+  <units>_trials.jsonl     one line per attempt, including rejected ones
+  <units>_accepted_run.py  the driver as last accepted (diff or roll back against it)
 
-    PYTHONIOENCODING=utf-8 python reclassify.py
+Every unit is re-run, not just the queued ones, so units.json never drifts from run.py.
+OVERRIDES (src -> leaf) are treated as human-confirmed labels.
+
+    PYTHONIOENCODING=utf-8 python reclassify.py [--check] [--note "ASCII note"]
 """
-import sys, os, re, json, importlib.util
+import sys, os, re, json, shutil, argparse, datetime, importlib.util
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import units_lib as U
 import build_review_html as B
@@ -28,24 +32,23 @@ HTML   = "./review.html"   # the review page to rebuild
 QUEUE  = ""                # blank => <name>_reclassify_queue.json next to HTML (from the backend)
 OVERRIDES = {}             # optional manual placements, e.g. {"02_行业装备/华为": "01_物料手册/华为/Datasheet"}
 
+SHOW = 30                  # max rows printed per section
+
 _key = lambda s: s.replace("\\", "/").strip("/")
 
 def load_driver(path):
     """动态加载分类驱动脚本（如 run.py），返回其模块对象，用于复用其中的 classify() 函数。
 
-    说明：
-        使用 importlib 按文件路径动态导入模块（而非普通 import），这样重分类时
-        用的正是第一遍分类时同一个 run.py 里的 classify 逻辑（改进规则后也是
-        同一份代码，保证前后两次分类方法一致）。若目标文件没有定义 classify 函数，
-        直接报错退出。
-
     参数：
         path (str): 驱动脚本文件路径（DRIVER 常量）。
     返回：
-        module: 加载后的模块对象（调用方通常只用它的 .classify 属性）。
+        module: 加载后的模块对象；没有定义 classify 函数时直接报错退出。
     """
     spec = importlib.util.spec_from_file_location("driver", path)
-    m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+    m = importlib.util.module_from_spec(spec)
+    # 直接编译源码，绕过 .pyc 缓存：缓存只看“修改时间(秒)+文件大小”，快速连改时会误用旧规则。
+    with open(path, "rb") as f:
+        exec(compile(f.read(), os.path.abspath(path), "exec"), m.__dict__)
     if not hasattr(m, "classify"):
         sys.exit(f"{path} has no classify(rel) function.")
     return m
@@ -61,80 +64,125 @@ def read_meta(html_path):
     m = re.search(r'id="metaData">(.*?)</script>', open(html_path, encoding="utf-8").read(), re.S)
     return json.loads(m.group(1)) if m else {}
 
-def main():
-    """入口函数：对“待重分类队列”中的单元重新分类，合并回 units.json 并重建审阅页面。
+def show(title, items):
+    """打印一组 (源单元, A, B) 明细，最多 SHOW 条；为空则不打印。"""
+    if not items:
+        return
+    print(f"\n{title}: {len(items)}")
+    for src, a, b in items[:SHOW]:
+        print(f"  {src}\n      {a}  ->  {b}")
+    if len(items) > SHOW:
+        print(f"  ... {len(items) - SHOW} more")
 
-    说明（对应 SKILL 中描述的往返流程 round-trip）：
-        1. 校验 HTML 和 units.json 都存在；从 HTML 读取 meta 得到队列文件的默认路径
-           "<name>_reclassify_queue.json"（除非 QUEUE 常量另外指定）。
-        2. 队列文件不存在则报错退出——需要先在审阅页面勾选“需要重新分类”并提交。
-        3. 读取队列中的单元 src 集合 queued，以及 OVERRIDES 中手动指定的覆盖项 ovr。
-        4. 用 load_driver 加载 DRIVER（即 run.py）里的 classify 函数——与首次分类
-           使用完全相同的方法，保证规则一致性。
-        5. 遍历 units.json 中的每一行：只处理 src 落在 queued 集合中的行；
-           若该 src 在 OVERRIDES 中，直接使用人工指定的 leaf（status 固定为
-           "normal"，note 为 "手动指定"）；否则重新调用 classify(r["src"])。
-           更新该行的 leaf/status/note，并把 rev（版本号）加 1——rev 提升是关键：
-           页面据此判断该单元的本地审阅状态（已勾选/已复核等）已过期，会在下次
-           刷新时重置为未审阅，从而让用户看到新的分类结果并重新确认。
-           同时统计 changed（目标是否真的变化了）和 invalid（新 leaf 是否仍不是
-           合法叶子目录）两个计数，并打印每一行的处理结果。
-        6. 把更新后的 rows 整体写回 UNITS（units.json）。
-        7. 复用 build_review_html.main()（通过临时替换 sys.argv 传参）重建 HTML，
-           保持原有的 srcRoot/name/big 不变，只刷新 units 数据。
-        8. 把已消费的队列文件重命名为 "<queue>.done"，防止之后被重复应用。
-        9. 打印汇总信息，若存在 invalid（非法叶子）则以退出码 1 提示需要关注。
+def main():
+    """入口函数：收集反馈 -> 用当前规则重跑全部单元 -> 打分 -> 通过闸门才写盘。
+
+    说明：
+        1. 读取队列（可以没有，例如只是精简规则）。verdict=ok 是人工确认的答案，
+           并入标签集；其余（redo，含旧格式队列）表示当前目标是错的，会撤销该单元已有的标签。
+        2. 先用“改规则之前”的输出给新标签打分。规则当时没见过这些答案，
+           所以这个数字反映真实泛化能力；在标签集上的得分则会随着改规则越来越乐观。
+        3. 用当前 classify() 重跑所有单元，由 U.carry_over 对照标签集打分。
+        4. 闸门：出现回归（以前答对的人工标签现在答错）或非法叶子则拒绝，不改任何计划数据。
+        5. 通过且非 --check 时写入标签集、units.json、HTML 和已接受的规则快照，并归档队列。
+        6. 无论结果如何都往 trials.jsonl 追加一行，失败的尝试同样是经验。
     """
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--check", action="store_true", help="score only; do not update the plan")
+    ap.add_argument("--note", default="", help="what this rule edit tries and why (logged)")
+    args = ap.parse_args()
     if not os.path.isfile(HTML):  sys.exit(f"HTML not found: {HTML!r} (build it first).")
     if not os.path.isfile(UNITS): sys.exit(f"units.json not found: {UNITS!r}")
     meta = read_meta(HTML)
     queue_path = QUEUE or os.path.join(os.path.dirname(os.path.abspath(HTML)),
                                        f"{meta.get('name','plan')}_reclassify_queue.json")
-    if not os.path.isfile(queue_path):
-        sys.exit(f"queue not found: {queue_path!r} — submit '需要重新分类' from the page first.")
+    has_queue = os.path.isfile(queue_path)
+    queue = json.load(open(queue_path, encoding="utf-8")) if has_queue else []
+    if not has_queue:
+        print(f"note: no new feedback ({os.path.basename(queue_path)} not found); re-scoring the rules only.")
 
-    queued = {_key(it["src"]) for it in json.load(open(queue_path, encoding="utf-8"))}
-    ovr = {_key(k): v for k, v in OVERRIDES.items()}
+    prev, golden = U.load_state(UNITS)
+    old = {r["src"]: r for r in prev}
+    by_key = {_key(s): s for s in old}
+    # 用可信清单而不是实时扫描 DST（见 units_lib.stable_leaf_dirs 的说明）。
+    leaves = {U.norm_leaf(l) for l in U.stable_leaf_dirs(DST)}
+
+    # --- 收集反馈 ---
+    labels = {_key(it["src"]): it["leaf"] for it in queue if it.get("verdict") == "ok"}
+    labels.update({_key(k): v for k, v in OVERRIDES.items()})
+    redo = {by_key[k] for k in (_key(it["src"]) for it in queue if it.get("verdict") != "ok")
+            if k in by_key and k not in labels}
+    bad_labels = sorted(k for k, v in labels.items() if k not in by_key or U.norm_leaf(v) not in leaves)
+    if bad_labels:
+        sys.exit("feedback names an unknown unit or a non-leaf target:\n  " + "\n  ".join(bad_labels))
+    labels = {by_key[k]: v for k, v in labels.items()}
+    fresh = {s: l for s, l in labels.items()
+             if s not in golden or U.norm_leaf(golden[s]) != U.norm_leaf(l)}
+    golden = {s: l for s, l in {**golden, **labels}.items() if s not in redo}
+    raw_before = lambda s: old[s].get("rule", old[s]["leaf"])
+    fresh_right = sum(U.norm_leaf(raw_before(s)) == U.norm_leaf(l) for s, l in fresh.items())
+
+    # --- 用当前规则重跑全部单元并打分 ---
     classify = load_driver(DRIVER).classify
-    rows = json.load(open(UNITS, encoding="utf-8"))
-    # 用可信清单而不是实时扫描 DST，避免目标树里已经存在的、之前分类挪进去的内容
-    # 被误判成合法叶子（见 units_lib.stable_leaf_dirs 的说明）。
-    leaves = {l.replace("\\", "/").lower() for l in U.stable_leaf_dirs(DST)}
-
-    changed = invalid = 0
-    print(f"# reclassify {len(queued)} queued unit(s) from {os.path.basename(queue_path)}\n")
+    rows = U.build_rows([(r["src"], r["count"]) for r in prev], classify)
+    unc = sum(r["status"] == "uncertain" for r in rows)
+    invalid = sorted({r["leaf"] for r in rows if U.norm_leaf(r["leaf"]) not in leaves})
+    rep = U.carry_over(rows, prev, golden)
+    stuck = []
     for r in rows:
-        k = _key(r["src"])
-        if k not in queued:
-            continue
-        old = r.get("leaf", "")
-        if k in ovr:
-            leaf, status, note = ovr[k], "normal", "手动指定"
-        else:
-            leaf, status, note = classify(r["src"])       # same method as the first pass
-        r["leaf"], r["status"] = leaf, status
-        r["note"] = (note + " · " if note else "") + "已重新分类"
-        r["rev"] = int(r.get("rev", 0)) + 1
-        moved = old != leaf
-        changed += moved
-        bad = leaf.replace("\\", "/").lower() not in leaves
-        invalid += bad
-        print(f"  {'MOVED ' if moved else 'same  '}{r['src']}\n      {old}  ->  {leaf}"
-              + ("   [!! not a real leaf]" if bad else ""))
+        if r["src"] in redo:
+            if U.norm_leaf(old[r["src"]]["leaf"]) == U.norm_leaf(r["leaf"]):
+                stuck.append((r["src"], old[r["src"]]["leaf"], r["leaf"]))
+            r["rev"] = int(old[r["src"]].get("rev", 0)) + 1    # 要求重分的单元必定重新待审
+            r["note"] = (r["note"] + " · " if r["note"] else "") + "已重新分类"
+    hits = U.rule_hits(classify, [r["src"] for r in rows])
 
-    json.dump(rows, open(UNITS, "w", encoding="utf-8"), ensure_ascii=False, indent=0)
+    if fresh:
+        print(f"fresh feedback : {fresh_right}/{len(fresh)} already right BEFORE this edit (honest generalization)")
+    print(f"confirmed set  : {rep['right']}/{rep['labeled']} right | fixed {len(rep['fixed'])}"
+          f" | broken {len(rep['broken'])} | silent errors {len(rep['silent'])}")
+    print(f"all units      : {len(rows)} | rules uncertain {unc} | unconfirmed targets changed {len(rep['changed'])}")
+    print(f"rules          : {len(hits)} returns | dead (0 hits) at lines {[l for l, n in hits.items() if n == 0]}"
+          f" | single-unit at lines {[l for l, n in hits.items() if n == 1]}")
+    if rep["orphaned"]:
+        print(f"orphaned labels: {len(rep['orphaned'])} (no such unit any more)")
+    show("REGRESSIONS (human -> rules now)", rep["broken"])
+    show("still wrong (human -> rules); the plan uses the human answer", rep["wrong"])
+    show("marked 需要重新分类 but target unchanged", stuck)
+    show("unconfirmed units whose target changed (old -> new) - sanity-check these", rep["changed"])
+    if invalid:
+        print("\nINVALID LEAVES:\n  " + "\n  ".join(invalid))
 
+    rejected = bool(rep["broken"] or invalid)
+    result = "rejected" if rejected else "check" if args.check else "accepted"
+    stem = os.path.splitext(UNITS)[0]
+    snapshot = stem + "_accepted_run.py"
+    with open(stem + "_trials.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps({
+            "time": f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S}", "result": result, "note": args.note,
+            "fresh": [fresh_right, len(fresh)], "confirmed": [rep["right"], rep["labeled"]],
+            "fixed": len(rep["fixed"]), "broken": [b[0] for b in rep["broken"]],
+            "silent": len(rep["silent"]), "uncertain": unc, "changed": len(rep["changed"]),
+            "invalid": invalid, "returns": len(hits)}, ensure_ascii=False) + "\n")
+    print(f"\nRESULT: {result.upper()}")
+    if rejected:
+        sys.exit("plan not updated - narrow or reorder the rule"
+                 + (f", or revert to {snapshot}" if os.path.isfile(snapshot) else ""))
+    if args.check:
+        return
+
+    U.dump_json(golden, U.golden_path(UNITS))
+    U.dump_json(rows, UNITS)
+    shutil.copy2(DRIVER, snapshot)
     # rebuild the HTML preserving the dataset's srcRoot / name / big
     sys.argv = ["build_review_html.py", UNITS, meta.get("srcRoot", ""), DST, HTML,
                 meta.get("name", "plan"), str(int(meta.get("big", 500) or 500))]
     B.main()
-
     # queue consumed -> archive so a stale queue isn't re-applied
-    try: os.replace(queue_path, queue_path + ".done")
-    except OSError: pass
-    print(f"\n# done: {len(queued)} reclassified, {changed} changed target, {invalid} invalid leaf."
-          f"\n# refresh the page to review them (they reset to unchecked/unreviewed).")
-    sys.exit(1 if invalid else 0)
+    if has_queue:
+        try: os.replace(queue_path, queue_path + ".done")
+        except OSError: pass
+    print("# refresh the page: confirmed rows stay reviewed, changed or requeued rows need review again.")
 
 if __name__ == "__main__":
     main()
